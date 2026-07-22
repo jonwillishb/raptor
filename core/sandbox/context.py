@@ -7,6 +7,7 @@ to each result.
 """
 
 import errno
+import functools
 import logging
 import os
 import shutil
@@ -327,6 +328,75 @@ def _cmd_visible_in_mount_tree(cmd, target, output, extra_paths) -> bool:
 _UNSET = object()
 
 
+# Filesystem magic numbers (statfs f_type) on which a Landlock ruleset
+# granting write access is silently ineffective: statfs() succeeds and
+# ordinary writes work, but a sandboxed child under a Landlock policy
+# gets EACCES on paths the policy nominally permits. Observed on WSL2's
+# /workspaces (v9fs 9p passthrough); the network/pass-through filesystems
+# below share the trait. Kept as a DENYLIST, not an allowlist: a false
+# "governable" verdict merely preserves prior behaviour, whereas a false
+# "ungovernable" verdict would needlessly relocate every run's fake home
+# off healthy local disks.
+_LANDLOCK_UNGOVERNABLE_FS_MAGIC = frozenset({
+    0x01021997,  # V9FS_MAGIC        — WSL2 /workspaces, plan9 9p passthrough
+    0x6969,      # NFS_SUPER_MAGIC
+    0xFF534D42,  # CIFS_MAGIC_NUMBER
+    0xFE534D42,  # SMB2_MAGIC_NUMBER
+    0x517B,      # SMB_SUPER_MAGIC   — legacy smbfs
+    0x65735546,  # FUSE_SUPER_MAGIC  — incl. virtiofs, sshfs, many gvfs
+})
+
+
+def _statfs_f_type(path: str) -> Optional[int]:
+    """Return the statfs ``f_type`` magic for *path*'s filesystem, or None
+    on any error (missing path, no libc, unsupported platform).
+
+    ``statfs`` resolves the actual mount backing ``path`` (so a /workspaces
+    v9fs mount over an overlay root reports v9fs, not overlay).
+    """
+    try:
+        import ctypes
+        import ctypes.util
+
+        class _Statfs(ctypes.Structure):
+            _fields_ = [
+                ("f_type", ctypes.c_long), ("f_bsize", ctypes.c_long),
+                ("f_blocks", ctypes.c_ulong), ("f_bfree", ctypes.c_ulong),
+                ("f_bavail", ctypes.c_ulong), ("f_files", ctypes.c_ulong),
+                ("f_ffree", ctypes.c_ulong), ("f_fsid", ctypes.c_long * 2),
+                ("f_namelen", ctypes.c_long), ("f_frsize", ctypes.c_long),
+                ("f_flags", ctypes.c_long), ("f_spare", ctypes.c_long * 4),
+            ]
+
+        libc = ctypes.CDLL(
+            ctypes.util.find_library("c") or "libc.so.6", use_errno=True,
+        )
+        buf = _Statfs()
+        if libc.statfs(os.fsencode(path), ctypes.byref(buf)) != 0:
+            return None
+        return buf.f_type & 0xFFFFFFFFFFFF
+    except Exception:
+        logger.debug("statfs probe failed for %s", path, exc_info=True)
+        return None
+
+
+@functools.lru_cache(maxsize=256)
+def _landlock_can_govern(path: str) -> bool:
+    """Best-effort: can Landlock enforce write rules on *path*'s filesystem?
+
+    Returns False only for filesystems on the known-ungovernable denylist
+    (9p/NFS/CIFS/SMB/FUSE), where a sandboxed child would otherwise get
+    EACCES creating files a Landlock policy nominally permits. Fails OPEN
+    — returns True on any error, a missing path, or an unknown fs — because
+    the caller uses a False verdict only to relocate the fake home off the
+    default location, so failing open preserves existing behaviour.
+    """
+    magic = _statfs_f_type(path)
+    if magic is None:
+        return True  # fail open — unknown fs / probe error
+    return magic not in _LANDLOCK_UNGOVERNABLE_FS_MAGIC
+
+
 @contextmanager
 def sandbox(block_network=_UNSET, target: str = None, output: str = None,
             map_root: bool = False, limits: dict = None,
@@ -551,6 +621,9 @@ def sandbox(block_network=_UNSET, target: str = None, output: str = None,
     # stage env overrides for the run() closure. Deferred to run-time
     # creation would add a race; we set up now so that Landlock's
     # writable_paths covers it. Requires output= so Landlock can write.
+    # Set unconditionally so the __exit__ teardown can reference it even
+    # when fake_home is False or the output-dir branch is taken.
+    _fake_home_tmpdir = None
     fake_home_env: dict = {}
     if fake_home:
         if not output:
@@ -558,49 +631,86 @@ def sandbox(block_network=_UNSET, target: str = None, output: str = None,
                 "fake_home=True requires output= so the fake home "
                 "directory is in a Landlock-writable location."
             )
-        fake_home_path = os.path.join(output, ".home")
-        # Symlink-TOCTOU defence. A sandboxed child has write access
-        # to `output`; in a callsite that reuses `output` across
-        # multiple sandbox() calls, an earlier child could have
-        # deleted `.home` (plus its XDG subdirs — all empty after
-        # initial creation) and replaced it with a symlink pointing
-        # at a user-writable location outside `output`. Without this
-        # check, the parent-side os.makedirs() below would follow the
-        # symlink and create `.config`, `.cache`, `.local/share`,
-        # `.local/state` inside the attacker-chosen directory (e.g.
-        # under `~/.ssh`, `~/Documents`, a backup root) — a bounded
-        # but real "write outside the sandbox" escape. We refuse to
-        # proceed if any of the paths we would materialise is already
-        # a symlink, forcing the caller to clean up `output` between
-        # runs or use a fresh dir.
-        _fake_home_paths = [
-            fake_home_path,
-            os.path.join(fake_home_path, ".config"),
-            os.path.join(fake_home_path, ".cache"),
-            os.path.join(fake_home_path, ".local"),
-            os.path.join(fake_home_path, ".local", "share"),
-            os.path.join(fake_home_path, ".local", "state"),
-        ]
-        for _p in _fake_home_paths:
-            try:
-                _st = os.lstat(_p)
-            except FileNotFoundError:
-                continue
-            # Anything that's not a regular directory is suspect: a
-            # prior sandboxed child could have replaced the expected
-            # dir with a symlink (→ parent mkdirs into attacker-chosen
-            # dir outside `output`), a FIFO (→ parent's chmod/stat
-            # hangs), a socket, or a device node. Refuse to proceed.
-            if not stat.S_ISDIR(_st.st_mode) or stat.S_ISLNK(_st.st_mode):
-                raise ValueError(
-                    f"fake_home refuses to materialise: {_p!r} exists "
-                    f"but is not a regular directory "
-                    f"(mode=0o{_st.st_mode:o}). A prior sandboxed "
-                    f"process may have replaced it to redirect "
-                    f"parent-side file operations or cause a hang. "
-                    f"Clean the output dir or use a fresh one."
-                )
-        os.makedirs(fake_home_path, mode=0o700, exist_ok=True)
+        # Base-directory selection. The historical choice — `<output>/.home`
+        # — assumes the sandboxed child can write under `output`. That holds
+        # under mount-ns (output is bind-mounted, real fs) and under
+        # Landlock-only when `output` is on a Landlock-governable fs. It
+        # FAILS under Landlock-only when `output` lives on a filesystem
+        # Landlock cannot enforce write rules on (WSL2 /workspaces v9fs,
+        # NFS/CIFS/FUSE mounts): the child gets EACCES creating its XDG dirs
+        # and the tool dies at startup with an empty stdout. In that case
+        # materialise the home under a host-tmp mkdtemp, which is a baseline
+        # writable root (see writable_paths init below) and — because such
+        # filesystems force the Landlock-only path, where no per-sandbox
+        # tmpfs replaces host /tmp — is directly visible to the child.
+        # Residual: a host that engaged mount-ns AND put `output` on an
+        # ungovernable fs would need the home bind-mounted in (host /tmp is
+        # tmpfs-replaced under mount-ns); in practice mount-ns setup falls
+        # back to Landlock-only on such filesystems, so this does not arise.
+        if _landlock_can_govern(output):
+            fake_home_path = os.path.join(output, ".home")
+            # Symlink-TOCTOU defence. A sandboxed child has write access
+            # to `output`; in a callsite that reuses `output` across
+            # multiple sandbox() calls, an earlier child could have
+            # deleted `.home` (plus its XDG subdirs — all empty after
+            # initial creation) and replaced it with a symlink pointing
+            # at a user-writable location outside `output`. Without this
+            # check, the parent-side os.makedirs() below would follow the
+            # symlink and create `.config`, `.cache`, `.local/share`,
+            # `.local/state` inside the attacker-chosen directory (e.g.
+            # under `~/.ssh`, `~/Documents`, a backup root) — a bounded
+            # but real "write outside the sandbox" escape. We refuse to
+            # proceed if any of the paths we would materialise is already
+            # a symlink, forcing the caller to clean up `output` between
+            # runs or use a fresh dir.
+            _fake_home_paths = [
+                fake_home_path,
+                os.path.join(fake_home_path, ".config"),
+                os.path.join(fake_home_path, ".cache"),
+                os.path.join(fake_home_path, ".local"),
+                os.path.join(fake_home_path, ".local", "share"),
+                os.path.join(fake_home_path, ".local", "state"),
+            ]
+            for _p in _fake_home_paths:
+                try:
+                    _st = os.lstat(_p)
+                except FileNotFoundError:
+                    continue
+                # Anything that's not a regular directory is suspect: a
+                # prior sandboxed child could have replaced the expected
+                # dir with a symlink (→ parent mkdirs into attacker-chosen
+                # dir outside `output`), a FIFO (→ parent's chmod/stat
+                # hangs), a socket, or a device node. Refuse to proceed.
+                if not stat.S_ISDIR(_st.st_mode) or stat.S_ISLNK(_st.st_mode):
+                    raise ValueError(
+                        f"fake_home refuses to materialise: {_p!r} exists "
+                        f"but is not a regular directory "
+                        f"(mode=0o{_st.st_mode:o}). A prior sandboxed "
+                        f"process may have replaced it to redirect "
+                        f"parent-side file operations or cause a hang. "
+                        f"Clean the output dir or use a fresh one."
+                    )
+            os.makedirs(fake_home_path, mode=0o700, exist_ok=True)
+        else:
+            # Relocate off the ungovernable output fs. mkdtemp yields a
+            # fresh 0o700 dir under the host tempdir per context, so the
+            # cross-run symlink-swap the guard above defends against cannot
+            # occur (no reuse) — the lstat sweep is unnecessary here.
+            import tempfile as _tempfile
+            fake_home_path = _tempfile.mkdtemp(prefix="raptor-fakehome-")
+            os.chmod(fake_home_path, 0o700)
+            _fake_home_tmpdir = fake_home_path
+            logger.debug(
+                "fake_home: output %r is on a Landlock-ungovernable fs; "
+                "relocated home to %s", output, fake_home_path,
+            )
+            # Ensure Landlock explicitly grants the relocated home even if
+            # the caller opted out of the /tmp baseline
+            # (exclude_tmp_baseline=True). Consumed by the writable_paths
+            # assembly below.
+            if writable_paths is None:
+                writable_paths = []
+            writable_paths.append(fake_home_path)
         # Override HOME and the XDG base dirs so that tools which
         # resolve ~ or $XDG_CONFIG_HOME etc. land inside the fake
         # home. We deliberately DO NOT override XDG_RUNTIME_DIR —
@@ -2506,6 +2616,18 @@ def sandbox(block_network=_UNSET, target: str = None, output: str = None,
                 logger.debug(
                     "persona tmpdir cleanup failed for %s",
                     _persona_tmpdir, exc_info=True,
+                )
+        # Fake-home tmpdir lifecycle: only set when fake_home was relocated
+        # off a Landlock-ungovernable output fs (mkdtemp under host tmp).
+        # The output-dir branch cleans up with the run dir and sets nothing.
+        if _fake_home_tmpdir is not None:
+            import shutil as _shutil
+            try:
+                _shutil.rmtree(_fake_home_tmpdir, ignore_errors=True)
+            except Exception:
+                logger.debug(
+                    "fake_home tmpdir cleanup failed for %s",
+                    _fake_home_tmpdir, exc_info=True,
                 )
 
 
