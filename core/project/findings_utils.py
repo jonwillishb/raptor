@@ -56,32 +56,74 @@ def count_vulns(findings: List[Dict[str, Any]]) -> int:
     return len(group_findings(findings))
 
 
+def _findings_list(data: Any) -> List[Dict[str, Any]]:
+    """Extract the findings list from a loaded JSON payload (bare list, or a
+    dict under ``findings`` / ``results``)."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return data.get("findings") or data.get("results") or []
+    return []
+
+
+def _normalise_orchestrated(f: Dict[str, Any]) -> Dict[str, Any]:
+    """Map /agentic ``orchestrated_report.json`` field names onto the common
+    finding schema so dedup/group/render work unchanged.
+
+    The analysis pipeline emits ``file_path`` / ``start_line``; the project
+    view keys on ``file`` / ``line`` (dedup, grouping) and reads
+    ``cvss_score_estimate`` + the ``is_exploitable`` / ``is_true_positive`` /
+    ``status`` verdict fields (already native to this schema) for display.
+    Only the location aliases need bridging. Mutates the freshly-loaded dict
+    in place (no shared state).
+    """
+    if not f.get("file") and f.get("file_path"):
+        f["file"] = f["file_path"]
+    if not f.get("line") and f.get("start_line"):
+        f["line"] = f["start_line"]
+    return f
+
+
 def load_findings_from_dir(run_dir: Path) -> List[Dict[str, Any]]:
     """Load a run directory's normalised findings list.
 
-    Reads the top-level ``findings.json`` first (authoritative when
-    present, even if empty). When it is ABSENT, fall back to
-    ``<run_dir>/validation/findings.json``: /agentic and /validate write
-    their normalised finding set into that ``validation/`` subdir rather
-    than the run-dir top level, so without this fallback the unified
-    project view (``/project findings`` / ``report`` / ``diff`` /
-    ``merge`` / ``correlate``) reported "No findings" for every agentic
-    run despite real results. Both files use the same finding schema
-    (``file`` / ``function`` / ``line`` / ``vuln_type`` / ``id`` /
-    ``status``), so no normalisation is needed — they dedup and group
-    through the same machinery. Mirrors the ``sca/findings.json`` subdir
-    precedent in :func:`load_sca_findings_from_dir`.
+    Source precedence (first present wins — never merged, so no
+    double-counting within a run):
+
+    1. Top-level ``findings.json`` — authoritative when present (even if
+       empty: 0 findings is a valid result, not a signal to fall back).
+    2. ``orchestrated_report.json`` — /agentic's richest artefact: every
+       scanned finding PLUS the analysed verdicts (``is_exploitable``,
+       ``cvss_score_estimate``, resolved ``vuln_type``, ``status``), so the
+       project view shows Exploitable/Confirmed/False-Positive + CVSS
+       instead of a flat "Other / Unconfirmed". Field names are bridged to
+       the common schema by :func:`_normalise_orchestrated`.
+    3. ``validation/findings.json`` — the /validate phase's finding set
+       (basic ``status``), a fallback for runs without an orchestrated
+       report.
+
+    Without (2)/(3) the unified project view (``/project findings`` /
+    ``report`` / ``diff`` / ``merge`` / ``correlate``) reported "No
+    findings" for every agentic run despite real results, because those
+    runs never write a top-level ``findings.json``. Mirrors the
+    ``sca/findings.json`` subdir precedent in
+    :func:`load_sca_findings_from_dir`.
     """
-    for rel in ("findings.json", "validation/findings.json"):
-        data = load_json(run_dir / rel)
-        if data is None:
-            continue
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return data.get("findings") or data.get("results") or []
-        return []
-    logger.debug(f"No findings.json (top-level or validation/) in {run_dir}")
+    data = load_json(run_dir / "findings.json")
+    if data is not None:
+        return _findings_list(data)
+
+    data = load_json(run_dir / "orchestrated_report.json")
+    if data is not None:
+        return [_normalise_orchestrated(f) for f in _findings_list(data)]
+
+    data = load_json(run_dir / "validation" / "findings.json")
+    if data is not None:
+        return _findings_list(data)
+
+    logger.debug(
+        f"No findings (top-level / orchestrated / validation) in {run_dir}"
+    )
     return []
 
 

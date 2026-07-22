@@ -268,3 +268,70 @@ class TestLoadFindingsFromDir(unittest.TestCase):
     def test_absent_everywhere_returns_empty(self):
         with TemporaryDirectory() as d:
             self.assertEqual(load_findings_from_dir(Path(d)), [])
+
+
+class TestLoadFindingsOrchestrated(unittest.TestCase):
+    """orchestrated_report.json (agentic's richest artefact) is preferred over
+    validation/findings.json and normalised to the common schema."""
+
+    @staticmethod
+    def _orch(fid, *, exploitable=True, vt="missing_authorization"):
+        # Agentic schema: file_path/start_line (not file/line) + verdict fields.
+        return {
+            "finding_id": fid, "file_path": "PCR.API/Services/X.cs",
+            "start_line": 42, "vuln_type": vt, "is_exploitable": exploitable,
+            "is_true_positive": True, "status": "exploitable" if exploitable else "false_positive",
+            "cvss_score_estimate": 6.5, "function": "f",
+        }
+
+    def test_reads_orchestrated_when_no_top_level(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "orchestrated_report.json").write_text(
+                json.dumps({"results": [self._orch("O1")]})
+            )
+            out = load_findings_from_dir(run)
+            self.assertEqual(len(out), 1)
+            # file_path/start_line bridged onto the common keys.
+            self.assertEqual(out[0]["file"], "PCR.API/Services/X.cs")
+            self.assertEqual(out[0]["line"], 42)
+            # verdict fields preserved for the renderer.
+            self.assertTrue(out[0]["is_exploitable"])
+            self.assertEqual(out[0]["cvss_score_estimate"], 6.5)
+
+    def test_orchestrated_preferred_over_validation(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "orchestrated_report.json").write_text(
+                json.dumps({"results": [self._orch("O1")]})
+            )
+            (run / "validation").mkdir()
+            (run / "validation" / "findings.json").write_text(
+                json.dumps([{"id": "V1", "file": "a.cs", "function": "f",
+                             "line": 1, "vuln_type": "other", "status": "not_disproven"}])
+            )
+            out = load_findings_from_dir(run)
+            self.assertEqual([f.get("finding_id") for f in out], ["O1"])
+
+    def test_top_level_still_beats_orchestrated(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "findings.json").write_text(
+                json.dumps([{"id": "TOP", "file": "a.cs", "line": 1}])
+            )
+            (run / "orchestrated_report.json").write_text(
+                json.dumps({"results": [self._orch("O1")]})
+            )
+            out = load_findings_from_dir(run)
+            self.assertEqual([f.get("id") for f in out], ["TOP"])
+
+    def test_orchestrated_does_not_clobber_existing_file_line(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            f = self._orch("O1")
+            f["file"] = "explicit.cs"   # already present → must be kept
+            f["line"] = 7
+            (run / "orchestrated_report.json").write_text(json.dumps({"results": [f]}))
+            out = load_findings_from_dir(run)
+            self.assertEqual(out[0]["file"], "explicit.cs")
+            self.assertEqual(out[0]["line"], 7)
