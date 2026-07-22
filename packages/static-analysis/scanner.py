@@ -829,10 +829,29 @@ def run_single_semgrep(
     # below — packages/semgrep/ is pure invocation logic.
     # Resolve binary explicitly to avoid broken-venv installations.
     semgrep_cmd = shutil.which("semgrep") or "/opt/homebrew/bin/semgrep"
+
+    # ``--json-output`` is a child-process file write into ``out_dir``. When
+    # ``out_dir`` sits on a filesystem Landlock can't enforce write rules on
+    # (WSL2 /workspaces v9fs, NFS/CIFS/FUSE), the sandboxed semgrep child
+    # gets EACCES writing it and exits non-zero with empty stdout — the same
+    # silent 0-findings failure the fake_home relocation fixes (see
+    # core/sandbox/context.py). Point semgrep at a governable host-tmp path
+    # and copy the result back into ``out_dir`` parent-side after the run
+    # (the parent is not under Landlock, so it writes the v9fs dir fine).
+    # SARIF is captured from stdout, so it needs no relocation.
+    from core.sandbox.context import _landlock_can_govern
+    json_child_path = json_out
+    json_relocated: Optional[Path] = None
+    if not _landlock_can_govern(str(out_dir)):
+        _fd, _tmp_json = tempfile.mkstemp(prefix="semgrep_json_", suffix=".json")
+        os.close(_fd)
+        json_child_path = Path(_tmp_json)
+        json_relocated = json_child_path
+
     cmd = semgrep_pkg.build_cmd(
         repo_path,
         config,
-        json_output_path=json_out,
+        json_output_path=json_child_path,
         rule_timeout=RaptorConfig.SEMGREP_RULE_TIMEOUT,
         semgrep_bin=semgrep_cmd,
     )
@@ -932,6 +951,22 @@ def run_single_semgrep(
             readable_paths=extra_config_readable_paths,
         )
 
+        # Copy semgrep's --json-output back into out_dir when it was
+        # relocated to a governable tmp path above. Parent-side write, so
+        # the (possibly v9fs) out_dir is writable here. Best-effort: the
+        # downstream coverage record (paths.scanned) degrades gracefully
+        # if the file is absent.
+        if json_relocated is not None:
+            try:
+                shutil.copyfile(json_relocated, json_out)
+            except OSError as _e:
+                logger.debug(f"semgrep json copy-back failed for '{name}': {_e}")
+            finally:
+                try:
+                    os.unlink(json_relocated)
+                except OSError:
+                    pass
+
         # Validate output
         if not so or not so.strip():
             logger.warning(f"Semgrep scan '{name}' produced empty output")
@@ -983,6 +1018,13 @@ def run_single_semgrep(
         raise
     except Exception as e:
         logger.error(f"Semgrep scan '{name}' failed: {e}")
+        # Don't leak the relocated --json-output tmp file if run() raised
+        # before the success-path copy-back ran.
+        if json_relocated is not None:
+            try:
+                os.unlink(json_relocated)
+            except OSError:
+                pass
         # Write empty SARIF on error. Same encoding posture as the
         # success path above — explicit UTF-8 so the downstream
         # parser sees a consistent byte shape regardless of host

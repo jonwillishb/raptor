@@ -386,3 +386,79 @@ class TestAllSemgrepPacksFailedExitCode:
             len(sarif_paths) > 0 and len(failed) == len(sarif_paths)
         )
         assert all_failed is False
+
+
+def _json_output_arg(cmd):
+    """Extract the ``--json-output`` value from a semgrep argv, or None."""
+    if "--json-output" in cmd:
+        i = cmd.index("--json-output")
+        if i + 1 < len(cmd):
+            return cmd[i + 1]
+    return None
+
+
+class TestJsonOutputRelocation:
+    """--json-output is a child-process write into out_dir. On a
+    Landlock-ungovernable out_dir fs (WSL2 v9fs etc.) the sandboxed child
+    can't write it, so scanner.py points semgrep at a governable tmp path
+    and copies the result back parent-side. See run_single_semgrep."""
+
+    @patch("core.sandbox.context._landlock_can_govern", return_value=False)
+    @patch("shutil.which")
+    @patch.object(_scanner_mod, "validate_sarif")
+    @patch.object(_scanner_mod, "run")
+    def test_relocates_json_off_ungovernable_fs(
+        self, mock_run, mock_validate, mock_which, _mock_gov, tmp_path,
+    ):
+        mock_which.return_value = "/usr/bin/semgrep"
+        mock_validate.return_value = True
+        captured = {}
+
+        def _fake_run(cmd, *a, **kw):
+            # Simulate semgrep writing its --json-output file, as the real
+            # child would, so the parent-side copy-back has something to move.
+            jp = _json_output_arg(cmd)
+            captured["json_arg"] = jp
+            if jp:
+                Path(jp).write_text('{"paths": {"scanned": []}}', encoding="utf-8")
+            return (0, '{"runs": []}', "")
+
+        mock_run.side_effect = _fake_run
+        run_single_semgrep(
+            name="crypto", config="p/default",
+            repo_path=tmp_path, out_dir=tmp_path, timeout=300,
+        )
+
+        # semgrep was pointed OFF out_dir (a governable tmp path)...
+        assert captured["json_arg"] is not None
+        assert not captured["json_arg"].startswith(str(tmp_path)), (
+            "json-output should be relocated off the ungovernable out_dir"
+        )
+        # ...and the metadata was copied back to the canonical out_dir path
+        # (where the coverage-record builder later reads it), tmp cleaned up.
+        assert (tmp_path / "semgrep_crypto.json").exists()
+        assert not Path(captured["json_arg"]).exists()
+
+    @patch("core.sandbox.context._landlock_can_govern", return_value=True)
+    @patch("shutil.which")
+    @patch.object(_scanner_mod, "validate_sarif")
+    @patch.object(_scanner_mod, "run")
+    def test_no_relocation_on_governable_fs(
+        self, mock_run, mock_validate, mock_which, _mock_gov, tmp_path,
+    ):
+        mock_which.return_value = "/usr/bin/semgrep"
+        mock_validate.return_value = True
+        captured = {}
+
+        def _fake_run(cmd, *a, **kw):
+            captured["json_arg"] = _json_output_arg(cmd)
+            return (0, '{"runs": []}', "")
+
+        mock_run.side_effect = _fake_run
+        run_single_semgrep(
+            name="crypto", config="p/default",
+            repo_path=tmp_path, out_dir=tmp_path, timeout=300,
+        )
+
+        # Governable fs → semgrep writes directly into out_dir (no tmp hop).
+        assert captured["json_arg"] == str(tmp_path / "semgrep_crypto.json")
