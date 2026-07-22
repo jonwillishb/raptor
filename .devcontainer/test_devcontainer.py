@@ -490,6 +490,7 @@ def run_all_tests(verbose: bool = False, skip_optional: bool = False) -> List[Te
     static_analysis_binaries = [
         ("semgrep", "--version", True, ["/scan", "static-analysis package"]),
         ("codeql", "--version", True, ["/codeql", "codeql package"]),
+        ("dotnet", "--version", True, ["/codeql (C# build/extraction)", ".NET targets"]),
     ]
 
     for binary, flag, required, used_by in static_analysis_binaries:

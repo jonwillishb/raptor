@@ -110,6 +110,29 @@ RUN mkdir -p /opt/codeql \
     && ln -s /opt/codeql/codeql /usr/local/bin/codeql
 
 # ============================================================================
+# .NET SDKs (8.0 + 10.0) — dotnet command
+# For CodeQL C# analysis and building .NET targets. Installed via the
+# official dotnet-install.sh into a shared system location so BOTH SDKs and
+# their PATH survive container rebuilds — a per-user ~/.dotnet install lives
+# only on the ephemeral overlay and is lost on rebuild. `libicu` is .NET's
+# globalization runtime dependency on Debian; install both SDKs side-by-side
+# into the same DOTNET_ROOT so `dotnet --list-sdks` reports both bands.
+# ============================================================================
+
+ARG DOTNET_CHANNEL_LTS=8.0
+ARG DOTNET_CHANNEL_CURRENT=10.0
+ENV DOTNET_ROOT=/usr/share/dotnet
+RUN apt-get update && apt-get install -y --no-install-recommends libicu72 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
+    && chmod +x /tmp/dotnet-install.sh \
+    && /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL_LTS}" --install-dir "${DOTNET_ROOT}" \
+    && /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL_CURRENT}" --install-dir "${DOTNET_ROOT}" \
+    && rm /tmp/dotnet-install.sh \
+    && chmod -R a+rX "${DOTNET_ROOT}" \
+    && ln -s "${DOTNET_ROOT}/dotnet" /usr/local/bin/dotnet
+
+# ============================================================================
 # PYTHON DEPENDENCIES
 # ============================================================================
 
@@ -153,7 +176,11 @@ RUN npm install -g yarn@1.22.22 pnpm@11.8.0
 # ENVIRONMENT CONFIGURATION
 # ============================================================================
 
-ENV PATH="/opt/codeql:${PATH}"
+ENV PATH="/opt/codeql:${DOTNET_ROOT}:${PATH}"
+# .NET: quiet the first-run banner/telemetry in the container (DOTNET_ROOT is
+# set in the .NET SDK install section above).
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
+ENV DOTNET_NOLOGO=1
 ENV GIT_TERMINAL_PROMPT=0
 ENV PYTHONUNBUFFERED=1
 # Ensure python can import repo packages when container runs
