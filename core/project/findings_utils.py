@@ -57,15 +57,31 @@ def count_vulns(findings: List[Dict[str, Any]]) -> int:
 
 
 def load_findings_from_dir(run_dir: Path) -> List[Dict[str, Any]]:
-    """Load findings list from a run directory's findings.json."""
-    data = load_json(run_dir / "findings.json")
-    if data is None:
-        logger.debug(f"No findings.json in {run_dir}")
+    """Load a run directory's normalised findings list.
+
+    Reads the top-level ``findings.json`` first (authoritative when
+    present, even if empty). When it is ABSENT, fall back to
+    ``<run_dir>/validation/findings.json``: /agentic and /validate write
+    their normalised finding set into that ``validation/`` subdir rather
+    than the run-dir top level, so without this fallback the unified
+    project view (``/project findings`` / ``report`` / ``diff`` /
+    ``merge`` / ``correlate``) reported "No findings" for every agentic
+    run despite real results. Both files use the same finding schema
+    (``file`` / ``function`` / ``line`` / ``vuln_type`` / ``id`` /
+    ``status``), so no normalisation is needed — they dedup and group
+    through the same machinery. Mirrors the ``sca/findings.json`` subdir
+    precedent in :func:`load_sca_findings_from_dir`.
+    """
+    for rel in ("findings.json", "validation/findings.json"):
+        data = load_json(run_dir / rel)
+        if data is None:
+            continue
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return data.get("findings") or data.get("results") or []
         return []
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        return data.get("findings") or data.get("results") or []
+    logger.debug(f"No findings.json (top-level or validation/) in {run_dir}")
     return []
 
 

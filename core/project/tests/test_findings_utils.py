@@ -10,6 +10,7 @@ from core.project.findings_utils import (
     dedup_key,
     group_findings,
     group_key,
+    load_findings_from_dir,
     load_sca_findings_from_dir,
     merge_sca_findings,
 )
@@ -202,3 +203,68 @@ class TestMergeScaFindings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLoadFindingsFromDir(unittest.TestCase):
+    """Top-level findings.json is authoritative; validation/findings.json is
+    the fallback for /agentic and /validate runs that write there."""
+
+    @staticmethod
+    def _row(fid, file="a.cs"):
+        return {"id": fid, "file": file, "function": "f", "line": 1,
+                "vuln_type": "missing_authorization", "status": "not_disproven"}
+
+    def test_reads_top_level(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "findings.json").write_text(json.dumps([self._row("A")]))
+            out = load_findings_from_dir(run)
+            self.assertEqual([f["id"] for f in out], ["A"])
+
+    def test_falls_back_to_validation_subdir(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "validation").mkdir()
+            (run / "validation" / "findings.json").write_text(
+                json.dumps([self._row("V1"), self._row("V2", file="b.cs")])
+            )
+            out = load_findings_from_dir(run)
+            self.assertEqual({f["id"] for f in out}, {"V1", "V2"})
+
+    def test_top_level_takes_precedence_over_validation(self):
+        # When both exist the top-level wins — it's authoritative and we
+        # must not merge/double-count across the two locations.
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "findings.json").write_text(json.dumps([self._row("TOP")]))
+            (run / "validation").mkdir()
+            (run / "validation" / "findings.json").write_text(
+                json.dumps([self._row("VAL")])
+            )
+            out = load_findings_from_dir(run)
+            self.assertEqual([f["id"] for f in out], ["TOP"])
+
+    def test_empty_top_level_does_not_fall_back(self):
+        # An intentionally-empty top-level findings.json (0 findings) is a
+        # valid result, not a signal to consult the fallback.
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "findings.json").write_text(json.dumps([]))
+            (run / "validation").mkdir()
+            (run / "validation" / "findings.json").write_text(
+                json.dumps([self._row("VAL")])
+            )
+            self.assertEqual(load_findings_from_dir(run), [])
+
+    def test_dict_shape_findings_key(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "validation").mkdir()
+            (run / "validation" / "findings.json").write_text(
+                json.dumps({"findings": [self._row("D")]})
+            )
+            self.assertEqual([f["id"] for f in load_findings_from_dir(run)], ["D"])
+
+    def test_absent_everywhere_returns_empty(self):
+        with TemporaryDirectory() as d:
+            self.assertEqual(load_findings_from_dir(Path(d)), [])
