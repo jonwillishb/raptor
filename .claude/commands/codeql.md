@@ -24,9 +24,14 @@ python3 raptor.py codeql --repo <path> [options]
 | `--scan-only` | Scan only — produce SARIF, skip LLM analysis (default) |
 | `--analyze` | Enable LLM-powered autonomous analysis + exploit generation |
 | `--build-command <cmd>` | Custom build command for database creation |
+| `--build-mode <none\|autobuild>` | CodeQL build mode for compiled languages. `none` = buildless extraction (C#, Java): no build runs — use when the build is broken, the toolchain is too new for a traced build, or the output dir isn't sandbox-writable. Needs a CodeQL CLI ≥ 2.16.4. Skips build detection and `--build-command`. |
 | `--extended` | Use extended security suites (more rules, slower) |
 | `--force` | Force database recreation |
 | `--max-findings <n>` | Max findings to analyse (with `--analyze`) |
+
+## CodeQL CLI resolution
+
+Both database creation and query analysis resolve the CLI the same way (so a DB is never built by one CLI and analysed by another): `CODEQL_CLI` env var → `$RAPTOR_DIR/codeql/codeql` (a locally-installed bundle, preferred over PATH) → `codeql` on PATH → `--codeql-cli <path>`. Drop a current CodeQL bundle at `$RAPTOR_DIR/codeql` to override a stale system CLI (e.g. an `/opt/codeql` too old to handle a newer toolchain) without passing a flag every run.
 
 ## SMT Dataflow Pre-Check
 

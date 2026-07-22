@@ -208,6 +208,7 @@ class CodeQLAgent:
         use_extended: bool = False,
         min_files: int = 3,
         sage_build_recall: Optional[str] = None,
+        build_mode: Optional[str] = None,
     ) -> CodeQLWorkflowResult:
         """
         Run complete autonomous CodeQL analysis workflow.
@@ -331,7 +332,18 @@ class CodeQLAgent:
             logger.info(f"{'=' * 70}")
 
             language_build_map = {}
-            for lang in detected:
+            if build_mode:
+                # Explicit build mode (e.g. ``none`` = buildless extraction):
+                # CodeQL handles source discovery itself, so skip build-system
+                # detection/synthesis entirely and attach no build command.
+                # The loop below is skipped (empty iterable) — the map is
+                # pre-populated with None build systems here.
+                logger.info(
+                    f"Build mode '{build_mode}' requested — skipping build-system "
+                    f"detection; CodeQL will extract without a build command."
+                )
+                language_build_map = {lang: None for lang in detected}
+            for lang in ([] if build_mode else detected):
                 if build_commands and lang in build_commands:
                     # Use custom build command
                     logger.info(f"{lang}: Using custom build command")
@@ -371,6 +383,7 @@ class CodeQLAgent:
                 language_build_map,
                 force=force_db_creation,
                 audit_run_dir=self.out_dir,
+                build_mode=build_mode,
             )
 
             # Clean up synthesised build artifacts. Per-path try

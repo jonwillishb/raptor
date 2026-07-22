@@ -550,3 +550,92 @@ class TestEvictStaleCanonicalGracePeriod:
             "orphaned canonical past grace period should be evicted"
         assert len(list(canonical.parent.glob("*.stale.*"))) == 1, \
             "exactly one stale marker should be created from eviction"
+
+
+def _run_create_build_mode(db_manager, tmp_path, build_mode, language="csharp"):
+    """Run create_database with an explicit build_mode (build_system=None,
+    as the agent supplies for buildless extraction) and capture the argv."""
+    captured = {"cmd": []}
+
+    def fake_run(cmd, **kwargs):
+        if "database" in cmd and "create" in cmd:
+            captured["cmd"] = list(cmd)
+        r = MagicMock()
+        r.returncode = 0
+        r.stdout = "" if ("database" in cmd) else "2.26.0\n"
+        r.stderr = "Initializing database at ...\nFinalizing database.\n"
+        return r
+
+    db_path = tmp_path / "db"
+    with patch('subprocess.run', side_effect=fake_run), \
+         patch.object(db_manager, '_count_database_files', return_value=0), \
+         patch.object(db_manager, 'save_metadata'), \
+         patch.object(db_manager, 'get_cached_database', return_value=None), \
+         patch.object(db_manager, 'compute_repo_hash', return_value='abc'), \
+         patch.object(db_manager, 'get_database_dir', return_value=db_path):
+        db_manager.create_database(
+            tmp_path, language, build_system=None, build_mode=build_mode,
+        )
+    return captured
+
+
+class TestBuildMode:
+    """--build-mode drives buildless / explicit-mode extraction."""
+
+    def test_build_mode_none_adds_flag(self, db_manager, tmp_path):
+        c = _run_create_build_mode(db_manager, tmp_path, "none")
+        assert "--build-mode=none" in c["cmd"]
+
+    def test_build_mode_none_attaches_no_command(self, db_manager, tmp_path):
+        c = _run_create_build_mode(db_manager, tmp_path, "none")
+        assert "--command" not in c["cmd"]
+
+    def test_no_build_mode_adds_no_flag(self, db_manager, tmp_path):
+        # Regression: default path must not emit --build-mode.
+        c = _run_create(db_manager, tmp_path, "make")
+        assert not any(str(a).startswith("--build-mode") for a in c["cmd"])
+
+
+class TestResolveCodeqlCli:
+    """Shared CLI resolver: CODEQL_CLI > $RAPTOR_DIR/codeql/codeql > PATH.
+    DatabaseManager and QueryRunner must resolve identically (a DB built by
+    one CLI and analysed by another fails with opaque pack errors)."""
+
+    def test_env_var_wins(self, tmp_path, monkeypatch):
+        from packages.codeql import database_manager as dm
+        cli = tmp_path / "envcodeql"
+        cli.write_text("#!/bin/sh\n")
+        cli.chmod(0o755)
+        monkeypatch.setenv("CODEQL_CLI", str(cli))
+        monkeypatch.setenv("RAPTOR_DIR", str(tmp_path))
+        assert dm.resolve_codeql_cli() == str(cli)
+
+    def test_raptor_dir_preferred_over_path(self, tmp_path, monkeypatch):
+        from packages.codeql import database_manager as dm
+        (tmp_path / "codeql").mkdir()
+        local = tmp_path / "codeql" / "codeql"
+        local.write_text("#!/bin/sh\n")
+        local.chmod(0o755)
+        monkeypatch.delenv("CODEQL_CLI", raising=False)
+        monkeypatch.setenv("RAPTOR_DIR", str(tmp_path))
+        with patch("shutil.which", return_value="/opt/codeql/codeql"):
+            assert dm.resolve_codeql_cli() == str(local)
+
+    def test_falls_back_to_path(self, tmp_path, monkeypatch):
+        from packages.codeql import database_manager as dm
+        monkeypatch.delenv("CODEQL_CLI", raising=False)
+        monkeypatch.setenv("RAPTOR_DIR", str(tmp_path))  # no codeql/ under it
+        with patch("shutil.which", return_value="/opt/codeql/codeql"):
+            assert dm.resolve_codeql_cli() == "/opt/codeql/codeql"
+
+    def test_database_manager_and_query_runner_agree(self, tmp_path, monkeypatch):
+        from packages.codeql import database_manager as dm
+        from packages.codeql.query_runner import QueryRunner
+        (tmp_path / "codeql").mkdir()
+        local = tmp_path / "codeql" / "codeql"
+        local.write_text("#!/bin/sh\n")
+        local.chmod(0o755)
+        monkeypatch.delenv("CODEQL_CLI", raising=False)
+        monkeypatch.setenv("RAPTOR_DIR", str(tmp_path))
+        with patch("shutil.which", return_value="/opt/codeql/codeql"):
+            assert QueryRunner().codeql_cli == dm.resolve_codeql_cli() == str(local)

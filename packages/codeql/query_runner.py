@@ -184,8 +184,8 @@ class QueryRunner:
         Args:
             codeql_cli: Path to CodeQL CLI (auto-detected if None)
         """
-        import shutil
-        self.codeql_cli = codeql_cli or shutil.which("codeql")
+        from packages.codeql.database_manager import resolve_codeql_cli
+        self.codeql_cli = codeql_cli or resolve_codeql_cli()
         if not self.codeql_cli:
             raise RuntimeError("CodeQL CLI not found")
 

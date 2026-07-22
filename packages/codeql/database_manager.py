@@ -42,6 +42,34 @@ from packages.codeql.tunables import CodeQLTunables
 logger = get_logger()
 
 
+def resolve_codeql_cli() -> Optional[str]:
+    """Resolve the CodeQL CLI path, shared by DatabaseManager and QueryRunner
+    so the two never diverge (a DB built by one CLI but analysed by another
+    fails with opaque pack/predicate errors).
+
+    Preference order:
+      1. ``CODEQL_CLI`` env var (explicit operator override)
+      2. ``$RAPTOR_DIR/codeql/codeql`` — a locally-installed CLI, preferred
+         over PATH because the system CLI (e.g. an old /opt/codeql) may be
+         too stale to extract or analyse newer toolchains.
+      3. ``codeql`` on PATH.
+
+    ``os.access(X_OK)`` throughout so a non-executable path fails detection
+    cleanly rather than at subprocess-spawn time.
+    """
+    env_cli = os.environ.get("CODEQL_CLI")
+    if env_cli and os.access(env_cli, os.X_OK):
+        return env_cli
+
+    raptor_dir = os.environ.get("RAPTOR_DIR")
+    if raptor_dir:
+        local_cli = os.path.join(raptor_dir, "codeql", "codeql")
+        if os.access(local_cli, os.X_OK):
+            return local_cli
+
+    return shutil.which("codeql")
+
+
 @dataclass
 class DatabaseMetadata:
     """Metadata for CodeQL database."""
@@ -125,19 +153,7 @@ class DatabaseManager:
         with a confusing stderr instead of failing the detection
         cleanly.
         """
-        import os
-
-        # Check environment variable
-        env_cli = os.environ.get("CODEQL_CLI")
-        if env_cli and os.access(env_cli, os.X_OK):
-            return env_cli
-
-        # Check PATH (shutil.which already requires X_OK)
-        cli_path = shutil.which("codeql")
-        if cli_path:
-            return cli_path
-
-        return None
+        return resolve_codeql_cli()
 
     def get_codeql_version(self) -> Optional[str]:
         """Get CodeQL version.
@@ -557,6 +573,7 @@ class DatabaseManager:
         build_system: Optional[BuildSystem] = None,
         force: bool = False,
         audit_run_dir: Optional[Path] = None,
+        build_mode: Optional[str] = None,
     ) -> DatabaseResult:
         """
         Create CodeQL database.
@@ -691,6 +708,13 @@ class DatabaseManager:
             f"--language={language}",
             f"--source-root={repo_path}",
         ]
+        # Explicit CodeQL build mode. ``none`` = buildless extraction for
+        # compiled languages that support it (C#, Java, ...): no build
+        # command runs, so it sidesteps build failures, tracer/toolchain
+        # version gaps, and sandbox-write restrictions on the build dir.
+        # When set we do NOT attach a ``--command`` below.
+        if build_mode:
+            cmd.append(f"--build-mode={build_mode}")
         # Central CodeQL resource tunables (-j / -M / --max-disk-cache,
         # tuning.json-backed).  ``include_disk_cache=True`` because
         # ``database create`` accepts the flag; ``database analyze``
@@ -750,7 +774,11 @@ class DatabaseManager:
         # so shell operators (&&, ||, ;, |) break. Wrap in a script unless
         # the command is already a path to an executable (e.g. synthesised builds).
         build_script = None
-        if build_system and build_system.command:
+        if build_mode:
+            # Buildless / explicit-mode extraction: CodeQL drives the build
+            # (or skips it) itself; attaching --command would conflict.
+            logger.info(f"Build mode: {build_mode} (no --command attached)")
+        elif build_system and build_system.command:
             build_cmd = build_system.command
             if Path(build_cmd).is_file() or re.fullmatch(r'[a-zA-Z0-9._-]+', build_cmd):
                 cmd.extend(["--command", build_cmd])
@@ -1074,6 +1102,7 @@ class DatabaseManager:
         force: bool = False,
         max_workers: Optional[int] = None,
         audit_run_dir: Optional[Path] = None,
+        build_mode: Optional[str] = None,
     ) -> Dict[str, DatabaseResult]:
         """
         Create multiple databases in parallel.
@@ -1104,6 +1133,7 @@ class DatabaseManager:
                     build_system,
                     force,
                     audit_run_dir,
+                    build_mode,
                 ): lang
                 for lang, build_system in language_build_map.items()
             }

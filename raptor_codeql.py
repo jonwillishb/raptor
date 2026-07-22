@@ -100,10 +100,16 @@ def run_autonomous_workflow(args):
     # Parse build commands
     build_commands = None
     if args.build_command:
-        if not languages or len(languages) != 1:
+        if getattr(args, "build_mode", None):
+            logger.warning(
+                "--build-command is ignored when --build-mode is set "
+                "(build-mode extraction attaches no build command)."
+            )
+        elif not languages or len(languages) != 1:
             logger.error("--build-command requires exactly one language")
             sys.exit(1)
-        build_commands = {languages[0]: args.build_command}
+        else:
+            build_commands = {languages[0]: args.build_command}
     sage_rows = recall_context_for_codeql_build(repo_path=args.repo, languages=languages)
     sage_build_ctx = format_sage_memories_for_prompt(sage_rows)
     if sage_build_ctx:
@@ -127,6 +133,7 @@ def run_autonomous_workflow(args):
         use_extended=args.extended,
         min_files=args.min_files,
         sage_build_recall=sage_build_ctx or None,
+        build_mode=getattr(args, "build_mode", None),
     )
 
     if not scan_result.success:
@@ -311,6 +318,15 @@ Examples:
     parser.add_argument("--repo", required=True, help="Repository path")
     parser.add_argument("--languages", help="Comma-separated languages")
     parser.add_argument("--build-command", help="Custom build command")
+    parser.add_argument(
+        "--build-mode", choices=["none", "autobuild"],
+        help="CodeQL build mode for compiled languages. 'none' = buildless "
+             "extraction (C#, Java): no build runs, so it works when the build "
+             "is broken, the toolchain is too new for a traced build, or the "
+             "output dir can't be written under the sandbox. Requires a CodeQL "
+             "CLI new enough to support --build-mode (>=2.16.4). Skips build "
+             "detection and --build-command.",
+    )
     parser.add_argument("--out", help="Output directory")
     parser.add_argument(
         "--force", action="store_true",
