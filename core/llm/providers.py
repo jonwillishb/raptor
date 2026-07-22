@@ -43,6 +43,29 @@ _TEMPERATURE_DEPRECATED_FROM = (4, 7)
 _CLAUDE_VERSION_RE = re.compile(r"claude-[a-z]+-(\d+)-(\d+)")
 
 
+class ModelRefusalError(RuntimeError):
+    """The model declined to answer (Anthropic ``stop_reason="refusal"``).
+
+    Distinct from a transport/parse failure: the request reached the model
+    and it returned a safety refusal with empty content. These are sometimes
+    probabilistic false positives on benign security-analysis prompts, so
+    ``core.llm.client._is_retryable_error`` treats this as retryable — a
+    re-sample (or a configured fallback model) usually succeeds.
+    """
+
+
+def _refusal_category(response: Any) -> str:
+    """Best-effort extraction of the refusal category for the error message.
+
+    Anthropic returns ``stop_details=RefusalStopDetails(category=..., ...)``
+    on refusals; shape may vary across SDK versions, so every access is
+    guarded and we fall back to ``category=unknown``.
+    """
+    details = getattr(response, "stop_details", None)
+    category = getattr(details, "category", None)
+    return f"category={category or 'unknown'}"
+
+
 def supports_temperature(model_name: str) -> bool:
     """Whether ``model_name`` accepts the ``temperature`` request parameter.
 
@@ -1637,6 +1660,18 @@ class AnthropicProvider(LLMProvider):
             response = self.client.messages.create(**create_kwargs)
             duration = time.monotonic() - t_start
 
+            # Anthropic may return stop_reason="refusal" with an empty
+            # content list — a (sometimes probabilistic) safety-classifier
+            # decision, occasionally a false positive on benign security-
+            # analysis prompts. Surface it as a distinct, retryable error
+            # rather than the misleading generic "empty content" so the
+            # LLMClient retry loop re-samples (usually clears) instead of
+            # aborting the whole run. See _is_retryable_error.
+            if getattr(response, "stop_reason", None) == "refusal":
+                raise ModelRefusalError(
+                    f"Anthropic refused the request "
+                    f"(stop_reason=refusal, {_refusal_category(response)})"
+                )
             # Extract text from response (guard against empty/non-text content)
             if not response.content:
                 raise RuntimeError("Anthropic returned empty content")

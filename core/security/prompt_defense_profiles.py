@@ -18,7 +18,26 @@ stripping, output schema validation, capability isolation.
 
 from __future__ import annotations
 
+import re
+
 from core.security.prompt_envelope import ModelDefenseProfile
+
+# Claude tier/version at (and above) which base64 payload encoding is
+# refused by the model's safety classifier — route these to the
+# no-base64 Claude profile. Mirrors the version-gating approach in
+# core.llm.providers.supports_temperature (gate on the number, not a
+# name list, so future tiers are covered automatically). The regex
+# matches the ``claude-<tier>-<major>-<minor>`` core anywhere in the
+# id, so Bedrock region prefixes and dated snapshots are handled.
+_CLAUDE_VERSION_RE = re.compile(r"claude-[a-z]+-(\d+)-(\d+)")
+_CLAUDE_BASE64_REFUSED_FROM = (4, 8)
+
+
+def _claude_refuses_base64(model_id: str) -> bool:
+    m = _CLAUDE_VERSION_RE.search((model_id or "").lower())
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2))) >= _CLAUDE_BASE64_REFUSED_FROM
 
 
 CONSERVATIVE = ModelDefenseProfile(
@@ -39,6 +58,29 @@ ANTHROPIC_CLAUDE = ModelDefenseProfile(
     envelope_xml=True,
     datamarking=True,
     base64_code=True,
+    slot_discipline=True,
+    markdown_strip=True,
+    role_placement="user-only",
+)
+
+
+# Claude 4.8+ variant: identical to ANTHROPIC_CLAUDE but with base64_code
+# disabled. Opus 4.8's safety classifier deterministically refuses prompts
+# that carry base64-encoded untrusted payloads with a "decode this"
+# instruction (returns stop_reason="refusal", category="bio" — a false
+# positive triggered by the encoding-evasion signature). Empirically
+# isolated 2026-07-21: base64_code=True → 3/3 refusals, base64_code=False
+# → 3/3 success; datamarking is not a trigger. Every other envelope layer
+# (nonce tags, datamarking sentinel, slot discipline, markdown strip,
+# role placement) is retained. See prompt-injection-base64 rationale in
+# the module docstring; this is the documented "model behaviour changed,
+# update the profile" path.
+ANTHROPIC_CLAUDE_NO_B64 = ModelDefenseProfile(
+    name="anthropic-claude-no-b64",
+    tag_style="nonce-only",
+    envelope_xml=True,
+    datamarking=True,
+    base64_code=False,
     slot_discipline=True,
     markdown_strip=True,
     role_placement="user-only",
@@ -135,6 +177,14 @@ def get_profile_for(model_id: str) -> ModelDefenseProfile:
     from core.security.llm_family import bare_model_id
 
     needle = model_id.lower()
+    # Claude >= 4.8 refuses base64-encoded payloads — route to the
+    # no-base64 Claude profile before the generic prefix match so it
+    # wins over ANTHROPIC_CLAUDE. Checked against both the raw and
+    # bare-stripped id so Bedrock/aggregator prefixes are handled.
+    if _claude_refuses_base64(needle) or _claude_refuses_base64(
+        bare_model_id(model_id)
+    ):
+        return ANTHROPIC_CLAUDE_NO_B64
     for prefix, profile in _BY_PREFIX:
         if needle.startswith(prefix):
             return profile

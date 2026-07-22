@@ -244,6 +244,16 @@ def _is_retryable_error(error: Exception) -> bool:
     if _is_daily_quota_error(error):
         return False
 
+    # Model safety refusals (Anthropic stop_reason="refusal", empty content)
+    # are often probabilistic false positives on benign security-analysis
+    # prompts — a re-sample of the same model usually succeeds, and if it
+    # doesn't the fallback-model path takes over. Retry rather than aborting
+    # the whole run on a single transient refusal. See
+    # core.llm.providers.ModelRefusalError.
+    from .providers import ModelRefusalError
+    if isinstance(error, ModelRefusalError):
+        return True
+
     # Per-minute rate limits are retryable (with backoff)
     if _is_quota_error(error):
         return True
